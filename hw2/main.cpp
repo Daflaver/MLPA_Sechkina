@@ -6,15 +6,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <cstdint>
-#include <random>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
-//OpenCL ядра
+//ядра opencl для int, float и double (макросы убирают копипаст между типами)
 const char* KERNEL_SOURCE = R"CLC(
 #ifdef cl_khr_fp64
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -113,14 +113,13 @@ DEFINE_MATMUL(double)
 #endif
 )CLC";
 
-//Вспомогательные функции OpenCL
 void check_cl(cl_int err, const char* msg) {
     if (err != CL_SUCCESS) {
-        throw std::runtime_error(std::string(msg) + " (OpenCL error " + std::to_string(err) + ")");
+        throw std::runtime_error(std::string(msg) + " (error " + std::to_string(err) + ")");
     }
 }
 
-std::string get_dev_str(cl_device_id dev, cl_device_info param) {
+std::string get_device_info_str(cl_device_id dev, cl_device_info param) {
     size_t sz = 0;
     clGetDeviceInfo(dev, param, 0, nullptr, &sz);
     std::string s(sz, '\0');
@@ -130,7 +129,9 @@ std::string get_dev_str(cl_device_id dev, cl_device_info param) {
 }
 
 std::string to_lower(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (size_t i = 0; i < s.size(); i++) {
+        s[i] = (char)std::tolower((unsigned char)s[i]);
+    }
     return s;
 }
 
@@ -138,10 +139,10 @@ size_t round_up(size_t n, size_t block) {
     return ((n + block - 1) / block) * block;
 }
 
-//загрузкf и кэширования ядер
+//один раз компилирует opencl-программу и кэширует созданные ядра
 class KernelLoader {
     cl_program program_ = nullptr;
-    std::unordered_map<std::string, cl_kernel> kernels_;
+    std::unordered_map<std::string, cl_kernel> cache_;
 public:
     KernelLoader(cl_context ctx, cl_device_id dev, const char* src) {
         cl_int err = CL_SUCCESS;
@@ -159,7 +160,7 @@ public:
     }
 
     ~KernelLoader() {
-        for (auto& kv : kernels_) clReleaseKernel(kv.second);
+        for (auto& kv : cache_) clReleaseKernel(kv.second);
         if (program_) clReleaseProgram(program_);
     }
 
@@ -167,19 +168,18 @@ public:
     KernelLoader& operator=(const KernelLoader&) = delete;
 
     cl_kernel get(const std::string& name) {
-        auto it = kernels_.find(name);
-        if (it != kernels_.end()) return it->second;
+        if (cache_.count(name)) return cache_[name];
         cl_int err = CL_SUCCESS;
         cl_kernel k = clCreateKernel(program_, name.c_str(), &err);
         check_cl(err, ("clCreateKernel: " + name).c_str());
-        kernels_[name] = k;
+        cache_[name] = k;
         return k;
     }
 };
 
 class GPUManager;
 
-//буфер на GPU (RAII, OpenCL-дескриптор скрыт в private)
+//буфер в памяти gpu (типы opencl скрыты внутри private)
 template <typename T>
 class GPUBuffer {
     GPUManager* mgr_ = nullptr;
@@ -194,10 +194,11 @@ public:
     GPUBuffer(const GPUBuffer&) = delete;
     GPUBuffer& operator=(const GPUBuffer&) = delete;
 
-    GPUBuffer(GPUBuffer&& other) noexcept : mgr_(other.mgr_), mem_(other.mem_), count_(other.count_) {
+    GPUBuffer(GPUBuffer&& other) {
+        mgr_ = other.mgr_; mem_ = other.mem_; count_ = other.count_;
         other.mgr_ = nullptr; other.mem_ = nullptr; other.count_ = 0;
     }
-    GPUBuffer& operator=(GPUBuffer&& other) noexcept {
+    GPUBuffer& operator=(GPUBuffer&& other) {
         if (this != &other) {
             if (mem_) clReleaseMemObject(mem_);
             mgr_ = other.mgr_; mem_ = other.mem_; count_ = other.count_;
@@ -211,7 +212,7 @@ public:
     std::vector<T> store() const;
 };
 
-// менеджер устройства и очереди OpenCL (RAII)
+//инициализация opencl и запуск ядер
 class GPUManager {
     cl_device_id dev_ = nullptr;
     cl_context ctx_ = nullptr;
@@ -229,17 +230,17 @@ public:
 
         std::string target = to_lower(vendor);
         std::vector<cl_device_id> devs;
-        //сначала ищем gpu, если не найдено то берем любые устройства (ех. cpu)
+        //сначала ищем gpu, если нет — берем любое доступное устройство
         cl_device_type types[] = {CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_ALL};
         for (cl_device_type t : types) {
-            for (auto p : plats) {
+            for (cl_platform_id p : plats) {
                 cl_uint nd = 0;
                 if (clGetDeviceIDs(p, t, 0, nullptr, &nd) != CL_SUCCESS || nd == 0) continue;
                 std::vector<cl_device_id> tmp(nd);
                 clGetDeviceIDs(p, t, nd, tmp.data(), nullptr);
-                for (auto d : tmp) {
-                    std::string v = to_lower(get_dev_str(d, CL_DEVICE_VENDOR));
-                    std::string n = to_lower(get_dev_str(d, CL_DEVICE_NAME));
+                for (cl_device_id d : tmp) {
+                    std::string v = to_lower(get_device_info_str(d, CL_DEVICE_VENDOR));
+                    std::string n = to_lower(get_device_info_str(d, CL_DEVICE_NAME));
                     if (target.empty() || v.find(target) != std::string::npos || n.find(target) != std::string::npos) {
                         devs.push_back(d);
                     }
@@ -247,13 +248,14 @@ public:
             }
             if (!devs.empty()) break;
         }
-        if (devs.empty() || idx < 0 || static_cast<size_t>(idx) >= devs.size()) {
+        if (devs.empty() || idx < 0 || (size_t)idx >= devs.size()) {
             throw std::runtime_error("OpenCL device not found");
         }
+
         dev_ = devs[idx];
-        name_ = get_dev_str(dev_, CL_DEVICE_NAME);
+        name_ = get_device_info_str(dev_, CL_DEVICE_NAME);
         clGetDeviceInfo(dev_, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &max_wg_, nullptr);
-        fp64_ = get_dev_str(dev_, CL_DEVICE_EXTENSIONS).find("cl_khr_fp64") != std::string::npos;
+        fp64_ = get_device_info_str(dev_, CL_DEVICE_EXTENSIONS).find("cl_khr_fp64") != std::string::npos;
 
         cl_int err = CL_SUCCESS;
         ctx_ = clCreateContext(nullptr, 1, &dev_, nullptr, nullptr, &err);
@@ -306,7 +308,7 @@ public:
     template <typename T>
     void run_binary(const std::string& name, const GPUBuffer<T>& a, const GPUBuffer<T>& b, GPUBuffer<T>& out, size_t block) {
         cl_kernel k = loader_->get(name);
-        int n = static_cast<int>(a.count_);
+        int n = (int)a.count_;
         clSetKernelArg(k, 0, sizeof(cl_mem), &a.mem_);
         clSetKernelArg(k, 1, sizeof(cl_mem), &b.mem_);
         clSetKernelArg(k, 2, sizeof(cl_mem), &out.mem_);
@@ -318,7 +320,7 @@ public:
     template <typename T>
     void run_unary(const std::string& name, const GPUBuffer<T>& a, GPUBuffer<T>& out, size_t block) {
         cl_kernel k = loader_->get(name);
-        int n = static_cast<int>(a.count_);
+        int n = (int)a.count_;
         clSetKernelArg(k, 0, sizeof(cl_mem), &a.mem_);
         clSetKernelArg(k, 1, sizeof(cl_mem), &out.mem_);
         clSetKernelArg(k, 2, sizeof(int), &n);
@@ -329,7 +331,7 @@ public:
     template <typename T>
     void run_reduce(const std::string& name, const GPUBuffer<T>& in, GPUBuffer<T>& out, size_t n, size_t block) {
         cl_kernel k = loader_->get(name);
-        int ni = static_cast<int>(n);
+        int ni = (int)n;
         clSetKernelArg(k, 0, sizeof(cl_mem), &in.mem_);
         clSetKernelArg(k, 1, sizeof(cl_mem), &out.mem_);
         clSetKernelArg(k, 2, block * sizeof(T), nullptr);
@@ -341,7 +343,7 @@ public:
     template <typename T>
     void run_matmul(const std::string& name, const GPUBuffer<T>& a, const GPUBuffer<T>& b, GPUBuffer<T>& c, int m, int n, int k, size_t tile) {
         cl_kernel krn = loader_->get(name);
-        int ti = static_cast<int>(tile);
+        int ti = (int)tile;
         size_t lbytes = tile * tile * sizeof(T);
         clSetKernelArg(krn, 0, sizeof(cl_mem), &a.mem_);
         clSetKernelArg(krn, 1, sizeof(cl_mem), &b.mem_);
@@ -365,53 +367,64 @@ std::vector<T> GPUBuffer<T>::store() const {
     return out;
 }
 
-// обобщенное API без типов OpenCL
-template <typename T> struct TypeTag;
-template <> struct TypeTag<int32_t> { static constexpr const char* name = "int"; };
-template <> struct TypeTag<float>   { static constexpr const char* name = "float"; };
-template <> struct TypeTag<double>  { static constexpr const char* name = "double"; };
+//функторы и математические функции (не работают с типами opencl напрямую)
+template <typename T>
+std::string type_name() {
+    if (std::is_same<T, int>::value) return "int";
+    if (std::is_same<T, float>::value) return "float";
+    return "double";
+}
 
-struct AddOp { static constexpr const char* name = "add"; template <typename T> T operator()(T a, T b) const { return a + b; } };
-struct SubOp { static constexpr const char* name = "sub"; template <typename T> T operator()(T a, T b) const { return a - b; } };
-struct MulOp { static constexpr const char* name = "mul"; template <typename T> T operator()(T a, T b) const { return a * b; } };
-struct DivOp { static constexpr const char* name = "div"; template <typename T> T operator()(T a, T b) const { return a / b; } };
-struct SiluOp { static constexpr const char* name = "silu"; template <typename T> T operator()(T x) const { return x / (T(1) + std::exp(-x)); } };
-struct GeluOp {
-    static constexpr const char* name = "gelu";
-    template <typename T> T operator()(T x) const {
-        T u = T(0.7978845608) * (x + T(0.044715) * x * x * x);
-        return T(0.5) * x * (T(1) + std::tanh(u));
+template <typename T> struct Plus   { std::string name() const { return "add"; } T operator()(T a, T b) const { return a + b; } };
+template <typename T> struct Minus  { std::string name() const { return "sub"; } T operator()(T a, T b) const { return a - b; } };
+template <typename T> struct Mult   { std::string name() const { return "mul"; } T operator()(T a, T b) const { return a * b; } };
+template <typename T> struct Divide { std::string name() const { return "div"; } T operator()(T a, T b) const { return a / b; } };
+
+template <typename T>
+struct SiLU {
+    std::string name() const { return "silu"; }
+    T operator()(T x) const { return x / (1 + std::exp(-x)); }
+};
+
+template <typename T>
+struct GELU {
+    std::string name() const { return "gelu"; }
+    T operator()(T x) const {
+        T u = (T)0.7978845608 * (x + (T)0.044715 * x * x * x);
+        return (T)0.5 * x * (1 + std::tanh(u));
     }
 };
 
 template <typename T, typename Op>
-GPUBuffer<T> gpu_binary(const GPUBuffer<T>& a, const GPUBuffer<T>& b, Op, size_t block = 256) {
-    if (a.size() != b.size()) throw std::invalid_argument("size mismatch");
+GPUBuffer<T> gpu_binary(const GPUBuffer<T>& a, const GPUBuffer<T>& b, Op op, size_t block = 256) {
     auto out = a.manager().template alloc_1d<T>(a.size());
-    if (a.size() > 0) a.manager().run_binary(std::string("bin_") + Op::name + "_" + TypeTag<T>::name, a, b, out, block);
+    if (a.size() > 0) {
+        a.manager().run_binary("bin_" + op.name() + "_" + type_name<T>(), a, b, out, block);
+    }
     return out;
 }
 
 template <typename T, typename Op>
-GPUBuffer<T> gpu_unary(const GPUBuffer<T>& a, Op, size_t block = 256) {
+GPUBuffer<T> gpu_unary(const GPUBuffer<T>& a, Op op, size_t block = 256) {
     auto out = a.manager().template alloc_1d<T>(a.size());
-    if (a.size() > 0) a.manager().run_unary(std::string("un_") + Op::name + "_" + TypeTag<T>::name, a, out, block);
+    if (a.size() > 0) {
+        a.manager().run_unary("un_" + op.name() + "_" + type_name<T>(), a, out, block);
+    }
     return out;
 }
 
-template <typename T> GPUBuffer<T> gpu_add(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, AddOp{}, block); }
-template <typename T> GPUBuffer<T> gpu_sub(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, SubOp{}, block); }
-template <typename T> GPUBuffer<T> gpu_mul(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, MulOp{}, block); }
-template <typename T> GPUBuffer<T> gpu_div(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, DivOp{}, block); }
-template <typename T> GPUBuffer<T> gpu_silu(const GPUBuffer<T>& a, size_t block = 256) { return gpu_unary(a, SiluOp{}, block); }
-template <typename T> GPUBuffer<T> gpu_gelu(const GPUBuffer<T>& a, size_t block = 256) { return gpu_unary(a, GeluOp{}, block); }
+template <typename T> GPUBuffer<T> gpu_add(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, Plus<T>(), block); }
+template <typename T> GPUBuffer<T> gpu_sub(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, Minus<T>(), block); }
+template <typename T> GPUBuffer<T> gpu_mul(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, Mult<T>(), block); }
+template <typename T> GPUBuffer<T> gpu_div(const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t block = 256) { return gpu_binary(a, b, Divide<T>(), block); }
+template <typename T> GPUBuffer<T> gpu_silu(const GPUBuffer<T>& a, size_t block = 256) { return gpu_unary(a, SiLU<T>(), block); }
+template <typename T> GPUBuffer<T> gpu_gelu(const GPUBuffer<T>& a, size_t block = 256) { return gpu_unary(a, GELU<T>(), block); }
 
 template <typename T>
 T gpu_sum(const GPUBuffer<T>& a, size_t block = 256) {
-    if (a.size() == 0) return T(0);
-    if (block == 0 || (block & (block - 1)) != 0) throw std::invalid_argument("block must be power of 2");
+    if (a.size() == 0) return 0;
     GPUManager& mgr = a.manager();
-    std::string kname = std::string("reduce_sum_") + TypeTag<T>::name;
+    std::string kname = "reduce_sum_" + type_name<T>();
 
     size_t cur_n = a.size();
     size_t groups = (cur_n + block - 1) / block;
@@ -419,6 +432,7 @@ T gpu_sum(const GPUBuffer<T>& a, size_t block = 256) {
     mgr.run_reduce(kname, a, buf1, cur_n, block);
     if (groups == 1) return buf1.store()[0];
 
+    //повторяем редукцию, пока все частичные суммы не сойдутся в 1 элемент
     auto buf2 = mgr.alloc_1d<T>((groups + block - 1) / block);
     GPUBuffer<T>* src = &buf1;
     GPUBuffer<T>* dst = &buf2;
@@ -434,179 +448,234 @@ T gpu_sum(const GPUBuffer<T>& a, size_t block = 256) {
 
 template <typename T>
 double gpu_mean(const GPUBuffer<T>& a, size_t block = 256) {
-    return a.size() ? static_cast<double>(gpu_sum(a, block)) / a.size() : 0.0;
+    return a.size() > 0 ? (double)gpu_sum(a, block) / a.size() : 0.0;
 }
 
 template <typename T>
 GPUBuffer<T> gpu_matmul(int m, int n, int k, const GPUBuffer<T>& a, const GPUBuffer<T>& b, size_t tile = 16) {
-    if (a.size() != static_cast<size_t>(m) * k || b.size() != static_cast<size_t>(k) * n) {
-        throw std::invalid_argument("matrix size mismatch");
-    }
-    auto c = a.manager().template alloc_1d<T>(static_cast<size_t>(m) * n);
-    a.manager().run_matmul(std::string("matmul_tiled_") + TypeTag<T>::name, a, b, c, m, n, k, tile);
+    auto c = a.manager().template alloc_1d<T>((size_t)m * n);
+    a.manager().run_matmul("matmul_tiled_" + type_name<T>(), a, b, c, m, n, k, tile);
     return c;
 }
 
-// общие данные и хелперы для тестов и бенчмарков
+//общие вспомогательные функции для тестов и замеров
 GPUManager& get_gpu() {
-    static GPUManager mgr("", 0);
+    static GPUManager mgr("nvidia", 0);
     return mgr;
 }
 
 template <typename T>
-std::vector<T> make_data(size_t n, bool no_zeros, unsigned seed = 42) {
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> dist(-9, 9);
+std::vector<T> fill_random(size_t n, bool no_zeros) {
     std::vector<T> v(n);
     for (size_t i = 0; i < n; i++) {
-        int r = dist(rng);
+        int r = rand() % 19 - 9;
         if (no_zeros && r == 0) r = 1;
-        v[i] = std::is_integral<T>::value ? T(r) : T(r) * T(0.37);
+        v[i] = (T)r;
+        if (!std::is_integral<T>::value) v[i] = v[i] * (T)0.37;
     }
     return v;
 }
 
-//GoogleTest
+//тесты на корректность (googletest)
+void check_equal(int a, int b) { EXPECT_EQ(a, b); }
+void check_equal(float a, float b) { EXPECT_NEAR(a, b, 1e-3f * (1.0f + std::fabs(a))); }
+void check_equal(double a, double b) { EXPECT_NEAR(a, b, 1e-6 * (1.0 + std::fabs(a))); }
+
 template <typename T>
-void expect_vec(const std::vector<T>& ref, const std::vector<T>& got) {
-    ASSERT_EQ(ref.size(), got.size());
-    for (size_t i = 0; i < ref.size(); i++) {
-        if constexpr (std::is_integral<T>::value) ASSERT_EQ(ref[i], got[i]);
-        else if constexpr (std::is_same<T, float>::value) ASSERT_NEAR(ref[i], got[i], 1e-3f * (1.0f + std::fabs(ref[i])));
-        else ASSERT_NEAR(ref[i], got[i], 1e-6 * (1.0 + std::fabs(ref[i])));
+void check_arrays(const std::vector<T>& expected, const std::vector<T>& got) {
+    ASSERT_EQ(expected.size(), got.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+        check_equal(expected[i], got[i]);
     }
+}
+
+template <typename T, typename Op>
+std::vector<T> scalar_binary(const std::vector<T>& a, const std::vector<T>& b, Op op) {
+    std::vector<T> res(a.size());
+    for (size_t i = 0; i < a.size(); i++) res[i] = op(a[i], b[i]);
+    return res;
 }
 
 template <typename T>
 void test_basic() {
     GPUManager& gpu = get_gpu();
-    const size_t n = 100003; //не кратно размеру блока
-    auto a = make_data<T>(n, false, 1);
-    auto b = make_data<T>(n, true, 2);
+    size_t n = 100003; //размер не кратен размеру блока
+    auto a = fill_random<T>(n, false);
+    auto b = fill_random<T>(n, true);
     auto ga = gpu.load_1d(a);
     auto gb = gpu.load_1d(b);
 
-    auto scalar_bin = [&](auto op) {
-        std::vector<T> r(n);
-        for (size_t i = 0; i < n; i++) r[i] = op(a[i], b[i]);
-        return r;
-    };
-
-    expect_vec(scalar_bin(AddOp{}), gpu_add(ga, gb).store());
-    expect_vec(scalar_bin(SubOp{}), gpu_sub(ga, gb).store());
-    expect_vec(scalar_bin(MulOp{}), gpu_mul(ga, gb).store());
-    expect_vec(scalar_bin(DivOp{}), gpu_div(ga, gb).store());
+    check_arrays(scalar_binary(a, b, Plus<T>()), gpu_add(ga, gb).store());
+    check_arrays(scalar_binary(a, b, Minus<T>()), gpu_sub(ga, gb).store());
+    check_arrays(scalar_binary(a, b, Mult<T>()), gpu_mul(ga, gb).store());
+    check_arrays(scalar_binary(a, b, Divide<T>()), gpu_div(ga, gb).store());
 
     T ref_sum = 0;
-    for (T x : a) ref_sum += x;
-    if constexpr (std::is_integral<T>::value) EXPECT_EQ(ref_sum, gpu_sum(ga));
-    else EXPECT_NEAR(ref_sum, gpu_sum(ga), 5e-2 + 1e-3 * std::fabs(ref_sum));
-    EXPECT_NEAR(static_cast<double>(ref_sum) / n, gpu_mean(ga), 1e-3);
+    for (size_t i = 0; i < n; i++) ref_sum += a[i];
+    //для суммы 100k float ошибка округления накапливается сильнее обычного допуска
+    if (std::is_same<T, float>::value) {
+        EXPECT_NEAR(ref_sum, gpu_sum(ga), 5e-2 + 1e-3 * std::fabs(ref_sum));
+    } else {
+        check_equal(ref_sum, gpu_sum(ga));
+    }
+    EXPECT_NEAR((double)ref_sum / n, gpu_mean(ga), 1e-3);
 
     int m = 37, k = 29, cols = 41;
-    auto ma = make_data<T>(m * k, false, 3);
-    auto mb = make_data<T>(k * cols, false, 4);
+    auto ma = fill_random<T>(m * k, false);
+    auto mb = fill_random<T>(k * cols, false);
     std::vector<T> ref_c(m * cols, 0);
-    for (int i = 0; i < m; i++)
-        for (int p = 0; p < k; p++)
-            for (int j = 0; j < cols; j++) ref_c[i * cols + j] += ma[i * k + p] * mb[p * cols + j];
-
-    auto gmc = gpu_matmul(m, cols, k, gpu.load_1d(ma), gpu.load_1d(mb), 16);
-    expect_vec(ref_c, gmc.store());
+    for (int i = 0; i < m; i++) {
+        for (int p = 0; p < k; p++) {
+            for (int j = 0; j < cols; j++) {
+                ref_c[i * cols + j] += ma[i * k + p] * mb[p * cols + j];
+            }
+        }
+    }
+    check_arrays(ref_c, gpu_matmul(m, cols, k, gpu.load_1d(ma), gpu.load_1d(mb), 16).store());
 }
 
 template <typename T>
-void test_act() {
+void test_activations() {
     GPUManager& gpu = get_gpu();
-    const size_t n = 100003;
-    auto a = make_data<T>(n, false, 5);
+    size_t n = 100003;
+    auto a = fill_random<T>(n, false);
     auto ga = gpu.load_1d(a);
 
     std::vector<T> ref_silu(n), ref_gelu(n);
+    SiLU<T> silu;
+    GELU<T> gelu;
     for (size_t i = 0; i < n; i++) {
-        ref_silu[i] = SiluOp{}(a[i]);
-        ref_gelu[i] = GeluOp{}(a[i]);
+        ref_silu[i] = silu(a[i]);
+        ref_gelu[i] = gelu(a[i]);
     }
-    expect_vec(ref_silu, gpu_silu(ga).store());
-    expect_vec(ref_gelu, gpu_gelu(ga).store());
+    check_arrays(ref_silu, gpu_silu(ga).store());
+    check_arrays(ref_gelu, gpu_gelu(ga).store());
 }
 
-TEST(Gpu, Int32)   { test_basic<int32_t>(); }
-TEST(Gpu, Float32) { test_basic<float>(); test_act<float>(); }
+TEST(Gpu, Int32)   { test_basic<int>(); }
+TEST(Gpu, Float32) { test_basic<float>(); test_activations<float>(); }
 TEST(Gpu, Float64) {
     if (!get_gpu().supports_fp64()) GTEST_SKIP() << "no cl_khr_fp64";
-    test_basic<double>(); test_act<double>();
+    test_basic<double>();
+    test_activations<double>();
 }
 
-//Google Benchmark
+//нагрузочные тесты (google benchmark)
 template <typename T, typename Op>
 void BM_Binary(benchmark::State& state) {
     GPUManager& gpu = get_gpu();
-    if constexpr (std::is_same<T, double>::value) if (!gpu.supports_fp64()) { state.SkipWithMessage("no fp64"); return; }
-    size_t n = state.range(0), bs = state.range(1);
-    if (bs > gpu.max_work_group_size()) { state.SkipWithMessage("bs too large"); return; }
-    auto ga = gpu.load_1d(make_data<T>(n, false));
-    auto gb = gpu.load_1d(make_data<T>(n, true));
+    if (std::is_same<T, double>::value && !gpu.supports_fp64()) {
+        state.SkipWithMessage("no fp64");
+        return;
+    }
+    size_t n = state.range(0);
+    size_t bs = state.range(1);
+    if (bs > gpu.max_work_group_size()) {
+        state.SkipWithMessage("bs too large");
+        return;
+    }
+    auto ga = gpu.load_1d(fill_random<T>(n, false));
+    auto gb = gpu.load_1d(fill_random<T>(n, true));
     gpu.sync();
-    for (auto _ : state) { auto gc = gpu_binary(ga, gb, Op{}, bs); gpu.sync(); benchmark::DoNotOptimize(gc); }
+    for (auto _ : state) {
+        auto gc = gpu_binary(ga, gb, Op(), bs);
+        gpu.sync();
+        benchmark::DoNotOptimize(gc);
+    }
 }
 
 template <typename T, typename Op>
 void BM_Unary(benchmark::State& state) {
     GPUManager& gpu = get_gpu();
-    if constexpr (std::is_same<T, double>::value) if (!gpu.supports_fp64()) { state.SkipWithMessage("no fp64"); return; }
-    size_t n = state.range(0), bs = state.range(1);
-    if (bs > gpu.max_work_group_size()) { state.SkipWithMessage("bs too large"); return; }
-    auto ga = gpu.load_1d(make_data<T>(n, false));
+    if (std::is_same<T, double>::value && !gpu.supports_fp64()) {
+        state.SkipWithMessage("no fp64");
+        return;
+    }
+    size_t n = state.range(0);
+    size_t bs = state.range(1);
+    if (bs > gpu.max_work_group_size()) {
+        state.SkipWithMessage("bs too large");
+        return;
+    }
+    auto ga = gpu.load_1d(fill_random<T>(n, false));
     gpu.sync();
-    for (auto _ : state) { auto gc = gpu_unary(ga, Op{}, bs); gpu.sync(); benchmark::DoNotOptimize(gc); }
+    for (auto _ : state) {
+        auto gc = gpu_unary(ga, Op(), bs);
+        gpu.sync();
+        benchmark::DoNotOptimize(gc);
+    }
 }
 
 template <typename T>
 void BM_Sum(benchmark::State& state) {
     GPUManager& gpu = get_gpu();
-    if constexpr (std::is_same<T, double>::value) if (!gpu.supports_fp64()) { state.SkipWithMessage("no fp64"); return; }
-    size_t n = state.range(0), bs = state.range(1);
-    if (bs > gpu.max_work_group_size()) { state.SkipWithMessage("bs too large"); return; }
-    auto ga = gpu.load_1d(make_data<T>(n, false));
+    if (std::is_same<T, double>::value && !gpu.supports_fp64()) {
+        state.SkipWithMessage("no fp64");
+        return;
+    }
+    size_t n = state.range(0);
+    size_t bs = state.range(1);
+    if (bs > gpu.max_work_group_size()) {
+        state.SkipWithMessage("bs too large");
+        return;
+    }
+    auto ga = gpu.load_1d(fill_random<T>(n, false));
     gpu.sync();
-    for (auto _ : state) { T s = gpu_sum(ga, bs); benchmark::DoNotOptimize(s); }
+    for (auto _ : state) {
+        T s = gpu_sum(ga, bs);
+        benchmark::DoNotOptimize(s);
+    }
 }
 
 template <typename T>
 void BM_Matmul(benchmark::State& state) {
     GPUManager& gpu = get_gpu();
-    if constexpr (std::is_same<T, double>::value) if (!gpu.supports_fp64()) { state.SkipWithMessage("no fp64"); return; }
-    int n = state.range(0);
+    if (std::is_same<T, double>::value && !gpu.supports_fp64()) {
+        state.SkipWithMessage("no fp64");
+        return;
+    }
+    int n = (int)state.range(0);
     size_t tile = state.range(1);
-    if (tile * tile > gpu.max_work_group_size()) { state.SkipWithMessage("tile too large"); return; }
-    auto ga = gpu.load_1d(make_data<T>(n * n, false));
-    auto gb = gpu.load_1d(make_data<T>(n * n, false));
+    if (tile * tile > gpu.max_work_group_size()) {
+        state.SkipWithMessage("tile too large");
+        return;
+    }
+    auto ga = gpu.load_1d(fill_random<T>(n * n, false));
+    auto gb = gpu.load_1d(fill_random<T>(n * n, false));
     gpu.sync();
-    for (auto _ : state) { auto gc = gpu_matmul(n, n, n, ga, gb, tile); gpu.sync(); benchmark::DoNotOptimize(gc); }
+    for (auto _ : state) {
+        auto gc = gpu_matmul(n, n, n, ga, gb, tile);
+        gpu.sync();
+        benchmark::DoNotOptimize(gc);
+    }
 }
 
-void args_1d(benchmark::internal::Benchmark* b) { b->ArgsProduct({{1000, 100000, 10000000}, {64, 128, 256}})->Unit(benchmark::kMillisecond); }
-void args_mm(benchmark::internal::Benchmark* b) { b->ArgsProduct({{64, 256, 512}, {8, 16}})->Unit(benchmark::kMillisecond); }
+void set_1d_args(benchmark::internal::Benchmark* b) {
+    b->ArgsProduct({{1000, 100000, 10000000}, {64, 128, 256}})->Unit(benchmark::kMillisecond);
+}
 
-BENCHMARK(BM_Binary<int32_t, AddOp>)->Apply(args_1d);
-BENCHMARK(BM_Binary<int32_t, DivOp>)->Apply(args_1d);
-BENCHMARK(BM_Sum<int32_t>)->Apply(args_1d);
-BENCHMARK(BM_Matmul<int32_t>)->Apply(args_mm);
+void set_matmul_args(benchmark::internal::Benchmark* b) {
+    b->ArgsProduct({{64, 256, 512}, {8, 16}})->Unit(benchmark::kMillisecond);
+}
 
-BENCHMARK(BM_Binary<float, AddOp>)->Apply(args_1d);
-BENCHMARK(BM_Binary<float, DivOp>)->Apply(args_1d);
-BENCHMARK(BM_Sum<float>)->Apply(args_1d);
-BENCHMARK(BM_Unary<float, SiluOp>)->Apply(args_1d);
-BENCHMARK(BM_Unary<float, GeluOp>)->Apply(args_1d);
-BENCHMARK(BM_Matmul<float>)->Apply(args_mm);
+BENCHMARK(BM_Binary<int, Plus<int>>)->Apply(set_1d_args);
+BENCHMARK(BM_Binary<int, Divide<int>>)->Apply(set_1d_args);
+BENCHMARK(BM_Sum<int>)->Apply(set_1d_args);
+BENCHMARK(BM_Matmul<int>)->Apply(set_matmul_args);
 
-BENCHMARK(BM_Binary<double, AddOp>)->Apply(args_1d);
-BENCHMARK(BM_Binary<double, DivOp>)->Apply(args_1d);
-BENCHMARK(BM_Sum<double>)->Apply(args_1d);
-BENCHMARK(BM_Unary<double, SiluOp>)->Apply(args_1d);
-BENCHMARK(BM_Unary<double, GeluOp>)->Apply(args_1d);
-BENCHMARK(BM_Matmul<double>)->Apply(args_mm);
+BENCHMARK(BM_Binary<float, Plus<float>>)->Apply(set_1d_args);
+BENCHMARK(BM_Binary<float, Divide<float>>)->Apply(set_1d_args);
+BENCHMARK(BM_Sum<float>)->Apply(set_1d_args);
+BENCHMARK(BM_Unary<float, SiLU<float>>)->Apply(set_1d_args);
+BENCHMARK(BM_Unary<float, GELU<float>>)->Apply(set_1d_args);
+BENCHMARK(BM_Matmul<float>)->Apply(set_matmul_args);
+
+BENCHMARK(BM_Binary<double, Plus<double>>)->Apply(set_1d_args);
+BENCHMARK(BM_Binary<double, Divide<double>>)->Apply(set_1d_args);
+BENCHMARK(BM_Sum<double>)->Apply(set_1d_args);
+BENCHMARK(BM_Unary<double, SiLU<double>>)->Apply(set_1d_args);
+BENCHMARK(BM_Unary<double, GELU<double>>)->Apply(set_1d_args);
+BENCHMARK(BM_Matmul<double>)->Apply(set_matmul_args);
 
 int main(int argc, char** argv) {
     printf("OpenCL device: %s\n", get_gpu().device_name().c_str());
@@ -614,7 +683,6 @@ int main(int argc, char** argv) {
     int test_res = RUN_ALL_TESTS();
     if (test_res != 0) return test_res;
 
-    benchmark::AddCustomContext("OpenCL Device", get_gpu().device_name());
     benchmark::Initialize(&argc, argv);
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
